@@ -3,5 +3,13 @@
   "name": "random-niconico-videos",
   "main": "cloudflare-example/worker.mjs",
   "compatibility_date": "2026-11-29",
-  "workers_dev": true
+  "workers_dev": true,
+  "durable_objects": {
+    "bindings": [
+      { "name": "NICO_API_GATE", "class_name": "NicoApiCoordinator" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["NicoApiCoordinator"] }
+  ]
 }
