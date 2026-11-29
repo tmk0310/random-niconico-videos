@@ -1,0 +1,7 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "random-niconico-videos",
+  "main": "cloudflare-example/worker.mjs",
+  "compatibility_date": "2026-11-29",
+  "workers_dev": true
+}

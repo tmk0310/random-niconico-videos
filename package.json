@@ -1,0 +1,21 @@
+{
+  "name": "random-niconico-videos",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "ニコニコ動画のタグからランダムに1件を選び、自動転送するCloudflare Worker",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "check": "node --check cloudflare-example/worker.mjs",
+    "test": "node cloudflare-example/verify.mjs",
+    "test:live": "node cloudflare-example/verify.mjs --live",
+    "build:check": "wrangler deploy --dry-run"
+  },
+  "devDependencies": {
+    "wrangler": "4.169.1"
+  }
+}
