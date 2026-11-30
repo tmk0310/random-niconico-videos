@@ -3,6 +3,8 @@ import { test } from "node:test";
 import worker, { NicoApiCoordinator } from "./app.mjs";
 import { NicoApiClient, BACKOFF_MS, MIN_GAP_MS, TIMEOUT_MS } from "./api-client.mjs";
 import { chooseVideo, validTag } from "./random.mjs";
+import { DRAW_SCRIPT } from "./draw-client.mjs";
+import { Script } from "node:vm";
 
 function storage() {
   const values = new Map();
@@ -17,7 +19,7 @@ function state(saved = storage()) {
 }
 
 const result = (count = 1, id = "sm9") => ({ meta: { status: 200, totalCount: count }, data: count ? [{ contentId: id }] : [] });
-const request = (tag = "音MAD") => new Request("https://example.workers.dev/?tag=" + encodeURIComponent(tag));
+const request = (tag = "音MAD", preview = false) => new Request("https://example.workers.dev/?" + new URLSearchParams({ tag, ...(preview ? { preview: "1" } : {}) }));
 
 function fixture({ duration = 1500, response } = {}) {
   const clock = { time: 1_000_000 };
@@ -48,11 +50,11 @@ test("10万件前後の境界でも、全範囲から選んだ順位を正しく
       assert.ok(offset >= 0 && offset <= 100_000);
       return result(end - begin, `sm${end - offset}`);
     };
-    const url = await chooseVideo("音MAD", search, () => rank);
+    const video = await chooseVideo("音MAD", search, () => rank);
     const last = calls.at(-1);
     assert.ok(last.begin <= rank && rank < last.end);
     assert.equal(last.offset, rank - last.begin);
-    assert.equal(url, `https://nico.ms/sm${last.end - last.offset}`);
+    assert.equal(video.url, `https://nico.ms/sm${last.end - last.offset}`);
     assert.ok(calls.length <= 42);
     if (size <= 100_000) assert.equal(calls.length, 2);
   }
@@ -210,6 +212,90 @@ test("各画面に運営責任を表示し、入力をHTMLとして実行させ�
   assert.ok(!body.includes("<svg"));
   assert.match(body, /&lt;svg/);
   for (const tag of ['"', "\\", " ", "\n", "a".repeat(201)]) assert.equal(validTag(tag), false);
+});
+
+test("ルートのフォームはプレビューを要求し、ブラウザー用スクリプトを配信する", async () => {
+  const response = await worker.fetch(new Request("https://example.workers.dev/"));
+  const body = await response.text();
+  assert.match(body, /name="preview" value="1"/);
+  assert.match(body, /id="draw-result"/);
+  assert.match(body, /src="\/draw.js" defer/);
+  assert.doesNotMatch(body, /http-equiv="refresh"/);
+  const policy = response.headers.get("Content-Security-Policy");
+  assert.match(policy, /script-src 'self'/);
+  assert.match(policy, /connect-src 'self'/);
+  assert.match(policy, /img-src https:\/\/\*\.nimg.jp/);
+  const script = await worker.fetch(new Request("https://example.workers.dev/draw.js"));
+  assert.match(script.headers.get("Content-Type"), /text\/javascript/);
+  assert.equal(await script.text(), DRAW_SCRIPT);
+  new Script(DRAW_SCRIPT);
+});
+
+test("プレビューに動画情報と再抽選フォームを表示し、自動転送しない", async () => {
+  const f = fixture({ duration: 10, response: () => Response.json({
+    meta: { status: 200, totalCount: 1 },
+    data: [{ contentId: "sm9", title: "テスト <動画> & タイトル", thumbnailUrl: "https://nicovideo.cdn.nimg.jp/thumbnails/9/9",
+      startTime: "2007-03-06T00:33:00+09:00", lengthSeconds: 3661, viewCounter: 123456, commentCounter: 2345, mylistCounter: 123, likeCounter: 0 }],
+  }) });
+  const coordinator = new NicoApiCoordinator(state(), {}, f.services);
+  const env = { NICO_API_GATE: { idFromName: (name) => name, get: () => coordinator } };
+  for (let i = 0; i < 2; i++) {
+    const response = await worker.fetch(request("音MAD", true), env);
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    assert.doesNotMatch(body, /http-equiv="refresh"/);
+    assert.match(body, /class="video-card" href="https:\/\/nico.ms\/sm9"/);
+    assert.match(body, /テスト &lt;動画&gt; &amp; タイトル/);
+    assert.match(body, /<img src="https:\/\/nicovideo.cdn.nimg.jp\/thumbnails\/9\/9"/);
+    assert.match(body, /123,456/);
+    assert.match(body, /2,345/);
+    assert.match(body, /<dt>いいね<\/dt><dd>0<\/dd>/);
+    assert.match(body, /1:01:01/);
+    assert.match(body, /2007\/3\/6 0:33:00/);
+    assert.match(body, /name="tag" value="音MAD"/);
+    assert.match(body, /もう一度抽選する/);
+  }
+  assert.equal(f.calls.length, 4, "動画情報のための追加API呼び出しは不要です。");
+  assert.ok(f.calls[0].url.searchParams.get("fields").includes("thumbnailUrl"));
+  assert.deepEqual(f.sleeps, [MIN_GAP_MS, MIN_GAP_MS, MIN_GAP_MS]);
+});
+
+test("欠けた動画情報には代替表示を使い、不正な画像URL・HTMLを出力しない", async () => {
+  for (const thumbnailUrl of [undefined, "javascript:alert(1)", "https://nicovideo.jp.evil.example/image", "data:image/svg+xml,<svg onload=alert(1)>"]) {
+    const f = fixture({ response: () => Response.json({ meta: { status: 200, totalCount: 1 }, data: [{ contentId: "sm9", title: '<img src=x onerror="alert(1)">', thumbnailUrl, viewCounter: -1 }] }) });
+    const response = await new NicoApiCoordinator(state(), {}, f.services).fetch(request("<タグ>", true));
+    const body = await response.text();
+    assert.equal(response.status, 200);
+    assert.match(body, /サムネイルなし/);
+    assert.match(body, /長さ不明/);
+    assert.match(body, /投稿日時不明/);
+    assert.match(body, /<dt>再生数<\/dt><dd>—<\/dd>/);
+    assert.match(body, /&lt;タグ&gt;/);
+    assert.match(body, /&lt;img src=x onerror=&quot;alert\(1\)&quot;&gt;/);
+    assert.doesNotMatch(body, /<img /);
+  }
+});
+
+test("プレビューの対象なし・休止・入力不正・共有管理エラーもフォーム内で表示できる", async () => {
+  const empty = fixture({ response: () => Response.json(result(0)) });
+  const down = fixture({ response: () => new Response("busy", { status: 503 }) });
+  const responses = [
+    await new NicoApiCoordinator(state(), {}, empty.services).fetch(request("なし", true)),
+    await new NicoApiCoordinator(state(), {}, down.services).fetch(request("休止", true)),
+    await worker.fetch(request('"', true)),
+    await worker.fetch(request("未設定", true)),
+    await worker.fetch(request("接続失敗", true), { NICO_API_GATE: { idFromName: () => { throw new Error("unavailable"); } } }),
+  ];
+  assert.deepEqual(responses.map((response) => response.status), [404, 503, 400, 503, 503]);
+  for (const response of responses) {
+    const body = await response.text();
+    assert.match(body, /id="draw-form"/);
+    assert.match(body, /id="draw-status"[^>]*>[^<]+<\/p>/);
+    assert.match(body, /id="draw-result"/);
+    assert.doesNotMatch(body, /http-equiv="refresh"/);
+    if (response.headers.has("Retry-After")) assert.equal(body.match(/再試行までの目安/g).length, 1);
+  }
+  assert.equal(down.calls.length, 1);
 });
 
 test("共有管理が未設定なら、直接APIを呼ぶフォールバックをしない", async () => {

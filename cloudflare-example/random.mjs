@@ -61,5 +61,5 @@ export async function chooseVideo(tag, search, random = randomIndex) {
   if (selected.meta.totalCount !== count || typeof id !== "string" || !/^[a-z]+\d+$/.test(id)) {
     throw new ServiceError("抽選中に検索結果が変化しました。時間をおいて再度開いてください。");
   }
-  return `https://nico.ms/${id}`;
+  return { ...selected.data[0], url: `https://nico.ms/${id}` };
 }

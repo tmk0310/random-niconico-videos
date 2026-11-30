@@ -17,7 +17,7 @@ const firstGate = new Promise((resolve) => { release = resolve; });
 const options = convertV4MiniflareOptions({
   name: "random-niconico-videos",
   rootPath: fileURLToPath(new URL("./", import.meta.url)),
-  modules: ["worker.mjs", "app.mjs", "api-client.mjs", "random.mjs"].map((name) => ({
+  modules: ["worker.mjs", "app.mjs", "api-client.mjs", "random.mjs", "draw-client.mjs"].map((name) => ({
     type: "ESModule", path: fileURLToPath(new URL(name, import.meta.url)),
   })),
   compatibilityDate: "2026-11-29",
@@ -52,13 +52,21 @@ try {
   assert.equal(calls.length, 2);
   assert.ok(calls[1].started - calls[0].finished >= 950, "API間の待機時間が足りません。");
 
+  const preview = await runtime.dispatchFetch("https://example.workers.dev/?preview=1&tag=preview");
+  assert.equal(preview.status, 200);
+  const previewBody = await preview.text();
+  assert.doesNotMatch(previewBody, /http-equiv="refresh"/);
+  assert.match(previewBody, /class="video-card" href="https:\/\/nico.ms\/sm9"/);
+  assert.match(previewBody, /もう一度抽選する/);
+  assert.equal(calls.length, 4);
+
   unavailable = true;
   const failed = await runtime.dispatchFetch("https://example.workers.dev/?tag=third");
   assert.equal(failed.status, 503);
   assert.ok(Number(failed.headers.get("Retry-After")) >= 300);
   const body = await failed.text();
   assert.ok(!body.includes('http-equiv="refresh"'));
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 5);
 
   await runtime.dispose();
   runtime = new Miniflare(options);
@@ -66,7 +74,7 @@ try {
   assert.equal(afterRestart.status, 503);
   assert.ok(Number(afterRestart.headers.get("Retry-After")) >= 295);
   await afterRestart.text();
-  assert.equal(calls.length, 3, "再起動後に休止状態を無視してAPIへアクセスしました。");
+  assert.equal(calls.length, 5, "再起動後に休止状態を無視してAPIへアクセスしました。");
   const about = await runtime.dispatchFetch("https://example.workers.dev/about");
   assert.match(await about.text(), /営利目的で利用することはできません/);
   console.log("PASS: workerd + SQLite persistence + global concurrency + restart cooldown");

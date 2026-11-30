@@ -79,7 +79,7 @@ export class NicoApiClient {
     const params = new URLSearchParams({
       q: `"${tag}"`,
       targets: "tagsExact",
-      fields: "contentId,startTime",
+      fields: "contentId,title,startTime,thumbnailUrl,lengthSeconds,viewCounter,commentCounter,mylistCounter,likeCounter",
       _sort: "-startTime",
       _limit: "1",
       _offset: String(offset),
