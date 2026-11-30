@@ -10,8 +10,8 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "check": "node --check cloudflare-example/worker.mjs && node --check cloudflare-example/app.mjs && node --check cloudflare-example/api-client.mjs && node --check cloudflare-example/random.mjs && node --check cloudflare-example/draw-client.mjs",
-    "test": "node cloudflare-example/verify.mjs",
+    "check": "node --check cloudflare-example/worker.mjs && node --check cloudflare-example/app.mjs && node --check cloudflare-example/api-client.mjs && node --check cloudflare-example/random.mjs && node --check cloudflare-example/draw-client.mjs && node --check cloudflare-example/draw-cache.mjs",
+    "test": "node --test cloudflare-example/verify.mjs cloudflare-example/verify-client.mjs",
     "test:runtime": "node cloudflare-example/verify-runtime.mjs",
     "test:live": "node cloudflare-example/verify.mjs --live",
     "build:check": "wrangler deploy --dry-run"

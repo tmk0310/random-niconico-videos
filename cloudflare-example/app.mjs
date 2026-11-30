@@ -1,7 +1,8 @@
 // Cloudflare固有の入口から分離し、共有管理と画面を単体でも検証します。
 import { NicoApiClient, ServiceError } from "./api-client.mjs";
-import { chooseVideo, validTag } from "./random.mjs";
+import { validTag } from "./random.mjs";
 import { DRAW_SCRIPT } from "./draw-client.mjs";
+import { NicoDrawCache, PrefetchCancelled, VERSION_CHECK_MS } from "./draw-cache.mjs";
 
 const NOTICE = "本サイトは個人の制作者が自己の責任で制作・運営する、非公式・非営利のサービスです。株式会社ドワンゴおよびニコニコ運営が提供するサービスではありません。";
 
@@ -107,33 +108,53 @@ function inputPage({ tag = "", video, message = "", status = 200, retryAfter } =
 export class NicoApiCoordinator {
   constructor(state, env, services = {}) {
     this.client = new NicoApiClient(state.storage, services);
-    this.busy = false;
-    this.ready = state.blockConcurrencyWhile(() => this.client.initialize());
+    this.cache = new NicoDrawCache(state.storage, this.client, services);
+    this.active = null;
+    this.waitingForeground = 0;
+    this.ready = state.blockConcurrencyWhile(async () => {
+      await this.client.initialize();
+      await this.cache.initialize();
+    });
   }
 
   async fetch(request) {
     const url = new URL(request.url);
     const tag = url.searchParams.get("tag");
     const preview = url.searchParams.get("preview") === "1";
+    const prefetch = preview && url.searchParams.get("prefetch") === "1";
     const options = { preview, tag };
     if (request.method !== "GET" || !validTag(tag)) return page("入力内容を確認してください", "<p>有効なタグ名を指定してください。</p>", { status: 400 });
     await this.ready;
-    if (this.busy) return errorPage(new ServiceError("現在ほかの抽選を処理しています。少し待ってから再度お試しください。", 429, 5), options);
-    this.busy = true;
+    const skipped = () => new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
+    if (prefetch && (this.active || this.waitingForeground)) return skipped();
+    if (!prefetch && this.active?.prefetch) {
+      this.waitingForeground++;
+      try { await this.active.done; } finally { this.waitingForeground--; }
+    }
+    if (this.active) return errorPage(new ServiceError("現在ほかの抽選を処理しています。少し待ってから再度お試しください。", 429, 5), options);
+    let finish;
+    this.active = { prefetch, done: new Promise((resolve) => { finish = resolve; }) };
     try {
-      const video = await chooseVideo(tag, this.client.search.bind(this.client));
+      const video = await this.cache.draw(tag, { shouldYield: () => prefetch && this.waitingForeground > 0 });
       if (!video) {
         const message = `「${tag}」タグに一致する動画がありません。`;
         return preview ? inputPage({ tag, message, status: 404 }) : page("動画が見つかりませんでした", `<p>${escapeHtml(message)}</p>`, { status: 404 });
       }
-      if (preview) return inputPage({ tag, video });
+      if (preview) {
+        const response = inputPage({ tag, video });
+        response.headers.set("X-Nico-Snapshot", this.cache.version);
+        response.headers.set("X-Nico-Cache-Expires", String(this.cache.checkedAt + VERSION_CHECK_MS));
+        return response;
+      }
       const target = video.url;
       return page("動画が決まりました", `<p>「${escapeHtml(tag)}」から動画を選びました。3秒後にニコニコへ移動します。</p>
 <p><a href="${escapeHtml(target)}" rel="noreferrer">選ばれた動画を開く</a></p>`, { target });
     } catch (error) {
+      if (error instanceof PrefetchCancelled) return skipped();
       return errorPage(error, options);
     } finally {
-      this.busy = false;
+      this.active = null;
+      finish();
     }
   }
 }
@@ -149,8 +170,8 @@ export default {
 <p>本サイトの提供および運営についての責任は、本サイトの制作者が負います。</p>
 <p>このサービスは無料です。広告、課金、アフィリエイトによる収益化は行いません。ニコニコ検索APIを営利目的で利用することはできません。</p>
 <p>公式の検索APIで動画を検索し、動画本体はニコニコのサイトで視聴します。削除・非公開になった動画など、再生できない場合があります。</p>
-<p>APIの連続呼び出しには直前の応答時間以上（最低1秒）の間隔を設けています。ニコニコ検索APIが503・429を返した場合や通信障害後は最低5分間休止し、自動再試行しません。</p>
-<p>APIの待機状態のみを保存します。本アプリでは利用者のIPアドレスや閲覧履歴を保存しません。ホスティング事業者側で処理されるアクセス情報は、<a href="https://www.cloudflare.com/privacypolicy/" rel="noreferrer">Cloudflareのプライバシーポリシー</a>を参照してください。</p>
+<p>APIの連続呼び出しには直前の応答時間に25ミリ秒を加えた間隔を設けています。ニコニコ検索APIが503・429を返した場合や通信障害後は最低5分間休止し、自動再試行しません。</p>
+<p>APIの待機状態と、タグごとの検索件数・期間分割を保存します。データの切り替えは利用時に全体で30分間隔で確認します。次の動画を1件先読みし、ページを開いている間だけブラウザーのメモリーに保持します。本アプリでは利用者のIPアドレスや閲覧履歴を保存しません。ホスティング事業者側で処理されるアクセス情報は、<a href="https://www.cloudflare.com/privacypolicy/" rel="noreferrer">Cloudflareのプライバシーポリシー</a>を参照してください。</p>
 <p><a href="https://site.nicovideo.jp/search-api-docs/snapshot.html" rel="noreferrer">ニコニコ検索APIの公式ガイド・利用規約</a></p>`);
     }
     if (url.pathname !== "/") return page("ページが見つかりません", "<p>入口のURLを開いてください。</p>", { status: 404 });

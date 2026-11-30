@@ -1,6 +1,7 @@
 const API = "https://snapshot.search.nicovideo.jp/api/v2/snapshot/video/contents/search";
+const VERSION_API = "https://snapshot.search.nicovideo.jp/api/v2/snapshot/version";
 export const TIMEOUT_MS = 10_000;
-export const MIN_GAP_MS = 1_000;
+export const PACING_MARGIN_MS = 25;
 export const BACKOFF_MS = 5 * 60_000;
 const STATE_KEY = "nico-api-schedule";
 
@@ -54,17 +55,37 @@ export class NicoApiClient {
     await this.storage.put(STATE_KEY, schedule);
   }
 
-  async search(tag, lower, upper, offset = 0) {
+  async request(url, validate, beforeRequest) {
     if (this.inFlight) throw new ServiceError("現在ほかの検索を処理しています。", 429, 2);
     this.inFlight = true;
     try {
-      return await this.searchOnce(tag, lower, upper, offset);
+      return await this.requestOnce(url, validate, beforeRequest);
     } finally {
       this.inFlight = false;
     }
   }
 
-  async searchOnce(tag, lower, upper, offset) {
+  async version({ beforeRequest } = {}) {
+    const result = await this.request(VERSION_API, (value) => typeof value?.last_modified === "string" && Number.isFinite(Date.parse(value.last_modified)), beforeRequest);
+    return new Date(result.last_modified).toISOString();
+  }
+
+  async search(tag, lower, upper, offset = 0, { details = true, beforeRequest } = {}) {
+    const params = new URLSearchParams({
+      q: `"${tag}"`,
+      targets: "tagsExact",
+      fields: details ? "contentId,title,startTime,thumbnailUrl,lengthSeconds,viewCounter,commentCounter,mylistCounter,likeCounter" : "contentId,startTime",
+      _sort: "-startTime",
+      _limit: "1",
+      _offset: String(offset),
+      _context: "RandomNicoVideo",
+    });
+    if (lower !== undefined) params.set("filters[startTime][gte]", dateString(lower));
+    if (upper !== undefined) params.set("filters[startTime][lt]", dateString(upper));
+    return this.request(`${API}?${params}`, (value) => value?.meta?.status === 200 && Number.isSafeInteger(value.meta.totalCount) && value.meta.totalCount >= 0, beforeRequest);
+  }
+
+  async requestOnce(url, validate, beforeRequest) {
     if (this.schedule.cooldownUntil > this.now()) {
       throw new ServiceError(
         "ニコニコ検索APIへのアクセスを一時休止しています。表示の時間が過ぎてから再度お試しください。",
@@ -75,18 +96,7 @@ export class NicoApiClient {
     while (this.schedule.nextAllowedAt > this.now()) {
       await this.sleep(this.schedule.nextAllowedAt - this.now());
     }
-
-    const params = new URLSearchParams({
-      q: `"${tag}"`,
-      targets: "tagsExact",
-      fields: "contentId,title,startTime,thumbnailUrl,lengthSeconds,viewCounter,commentCounter,mylistCounter,likeCounter",
-      _sort: "-startTime",
-      _limit: "1",
-      _offset: String(offset),
-      _context: "RandomNicoVideo",
-    });
-    if (lower !== undefined) params.set("filters[startTime][gte]", dateString(lower));
-    if (upper !== undefined) params.set("filters[startTime][lt]", dateString(upper));
+    beforeRequest?.();
 
     const started = this.now();
     // 呼び出し中の停止・再デプロイでも、結果不明の呼び出し直後に再試行しません。
@@ -98,7 +108,7 @@ export class NicoApiClient {
     let transportError;
     const requested = this.now();
     try {
-      response = await this.transport(`${API}?${params}`, {
+      response = await this.transport(url, {
         headers: { "User-Agent": "RandomNicoVideo/2.0" },
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
@@ -112,8 +122,7 @@ export class NicoApiClient {
     const duration = Math.max(1, finished - requested);
     const coolingDown = Boolean(transportError) || response?.status === 503 || response?.status === 429 || result?.meta?.status === 503 || result?.meta?.status === 429;
     const delay = Math.max(
-      MIN_GAP_MS,
-      duration,
+      duration + PACING_MARGIN_MS,
       coolingDown ? BACKOFF_MS : 0,
       retryDelay(response?.headers.get("Retry-After"), finished),
     );
@@ -127,7 +136,7 @@ export class NicoApiClient {
       );
     }
     if (!response.ok) throw new ServiceError(`ニコニコ検索APIがエラーを返しました (${response.status})。`, 503, Math.ceil(delay / 1000));
-    if (result.meta?.status !== 200 || !Number.isSafeInteger(result.meta.totalCount) || result.meta.totalCount < 0) {
+    if (!validate(result)) {
       throw new ServiceError("正常な検索結果を取得できませんでした。", 503, Math.ceil(delay / 1000));
     }
     return result;

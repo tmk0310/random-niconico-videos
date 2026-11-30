@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import worker, { NicoApiCoordinator } from "./app.mjs";
-import { NicoApiClient, BACKOFF_MS, MIN_GAP_MS, TIMEOUT_MS } from "./api-client.mjs";
+import { NicoApiClient, BACKOFF_MS, PACING_MARGIN_MS, TIMEOUT_MS } from "./api-client.mjs";
+import { NicoDrawCache, VERSION_CHECK_MS } from "./draw-cache.mjs";
 import { chooseVideo, validTag } from "./random.mjs";
 import { DRAW_SCRIPT } from "./draw-client.mjs";
 import { Script } from "node:vm";
@@ -20,22 +21,141 @@ function state(saved = storage()) {
 
 const result = (count = 1, id = "sm9") => ({ meta: { status: 200, totalCount: count }, data: count ? [{ contentId: id }] : [] });
 const request = (tag = "音MAD", preview = false) => new Request("https://example.workers.dev/?" + new URLSearchParams({ tag, ...(preview ? { preview: "1" } : {}) }));
+const prefetchRequest = (tag) => new Request(request(tag, true).url + "&prefetch=1");
 
-function fixture({ duration = 1500, response } = {}) {
+function fixture({ duration = 1500, response, version = "2026-11-30T05:00:00+09:00" } = {}) {
   const clock = { time: 1_000_000 };
   const calls = [];
   const sleeps = [];
+  let searches = 0;
   const services = {
     now: () => clock.time,
     sleep: async (ms) => { sleeps.push(ms); clock.time += ms; },
     fetch: async (url, options) => {
       calls.push({ url: new URL(url), options, started: clock.time });
       clock.time += duration;
-      return response ? response(calls.length) : Response.json(result());
+      if (new URL(url).pathname.endsWith("/version")) return Response.json({ last_modified: typeof version === "function" ? version() : version });
+      return response ? response(++searches, calls.at(-1)) : Response.json(result());
     },
   };
   return { clock, calls, sleeps, services };
 }
+
+async function drawCache(saved, f) {
+  const client = new NicoApiClient(saved, f.services);
+  await client.initialize();
+  const cache = new NicoDrawCache(saved, client, { ...f.services, random: () => 0 });
+  await cache.initialize();
+  return cache;
+}
+
+test("件数キャッシュを再起動後も使い、通常の再抽選は動画取得1回で済む", async () => {
+  const saved = storage();
+  const f = fixture({ duration: 10 });
+  const cache = await drawCache(saved, f);
+  await cache.draw("音MAD");
+  assert.equal(f.calls.length, 3);
+  await cache.draw("音MAD");
+  assert.equal(f.calls.length, 4);
+  const restarted = await drawCache(saved, f);
+  assert.equal((await restarted.draw("音MAD")).url, "https://nico.ms/sm9");
+  assert.equal(f.calls.length, 5);
+  assert.equal(f.calls.filter((call) => call.url.pathname.endsWith("/version")).length, 1);
+  assert.equal(f.calls.filter((call) => call.url.searchParams.get("fields") === "contentId,startTime").length, 1);
+});
+
+test("更新確認は全タグで30分に1回、バージョン変更後は使ったタグだけ再取得する", async () => {
+  let version = "2026-11-30T05:00:00+09:00";
+  const f = fixture({ duration: 10, version: () => version });
+  const cache = await drawCache(storage(), f);
+  await cache.draw("a");
+  await cache.draw("b");
+  assert.equal(f.calls.length, 5);
+  f.clock.time += VERSION_CHECK_MS;
+  await cache.draw("a");
+  assert.equal(f.calls.length, 7, "同じバージョンなら件数を再取得しません。");
+  assert.equal(cache.tags.size, 2);
+  version = "2026-12-01T05:00:00+09:00";
+  f.clock.time += VERSION_CHECK_MS;
+  await cache.draw("a");
+  assert.equal(f.calls.length, 10);
+  assert.deepEqual([...cache.tags.keys()], ["a"]);
+  await cache.draw("b");
+  assert.equal(f.calls.length, 12);
+  assert.equal(f.calls.filter((call) => call.url.pathname.endsWith("/version")).length, 3);
+});
+
+test("件数が変化した場合だけ一度再構築し、API障害では再試行しない", async () => {
+  let changed = false;
+  let unavailable = false;
+  const f = fixture({ duration: 10, response: () => unavailable ? new Response("busy", { status: 503 }) : Response.json(result(changed ? 2 : 1)) });
+  const cache = await drawCache(storage(), f);
+  await cache.draw("a");
+  changed = true;
+  await cache.draw("a");
+  assert.equal(f.calls.length, 6, "不一致の取得1回と、件数・動画の再取得2回です。");
+  assert.equal(cache.tags.get("a").count, 2);
+  unavailable = true;
+  await assert.rejects(cache.draw("a"), (error) => error.status === 503);
+  assert.equal(f.calls.length, 7);
+  await assert.rejects(cache.draw("b"), (error) => error.status === 503);
+  assert.equal(f.calls.length, 7);
+});
+
+test("更新確認APIにも共有の待機・休止を適用する", async () => {
+  const saved = storage();
+  const f = fixture({ duration: 10 });
+  const transport = f.services.fetch;
+  f.services.fetch = async (...args) => {
+    if (String(args[0]).endsWith("/version")) { f.calls.push({ url: new URL(args[0]) }); return new Response("busy", { status: 503 }); }
+    return transport(...args);
+  };
+  const cache = await drawCache(saved, f);
+  await assert.rejects(cache.draw("a"), (error) => error.retryAfter === 300);
+  const restarted = await drawCache(saved, f);
+  await assert.rejects(restarted.draw("b"), (error) => error.status === 503);
+  assert.equal(f.calls.length, 1);
+});
+
+test("大きなタグの分割木を再利用しても、全範囲の順位と境界を保つ", async () => {
+  const size = 500_003;
+  const start = Date.UTC(2007, 0, 1);
+  const step = 15 * 60 * 1000;
+  const tree = {};
+  let calls = 0;
+  let selected;
+  const search = async (tag, lower, upper, offset = 0) => {
+    calls++;
+    const begin = Math.max(0, Math.min(size, lower === undefined ? 0 : Math.ceil((lower - start) / step)));
+    const end = Math.max(begin, Math.min(size, upper === undefined ? size : Math.ceil((upper - start) / step)));
+    selected = { begin, end, offset };
+    return result(end - begin, `sm${end - offset}`);
+  };
+  const seen = new Set();
+  for (const rank of [0, 0, size - 1, size - 1, 100_000, 100_000]) {
+    const before = calls;
+    await chooseVideo("large", search, () => rank, tree);
+    assert.equal(selected.offset, rank - selected.begin);
+    assert.ok(selected.begin <= rank && rank < selected.end);
+    assert.ok(selected.offset <= 100_000);
+    if (seen.has(rank)) assert.equal(calls - before, 1);
+    seen.add(rank);
+  }
+  const before = calls;
+  await chooseVideo("large", search, () => size - 1, tree);
+  assert.equal(calls - before, 1, "確認済みの経路では動画取得だけ行います。");
+});
+
+test("キャッシュの件数と保存サイズを制限し、保存内容に動画や履歴を含めない", async () => {
+  const saved = storage();
+  const f = fixture({ duration: 10 });
+  const cache = await drawCache(saved, f);
+  for (let i = 0; i < 20; i++) await cache.draw(`tag${i}`);
+  assert.equal(cache.tags.size, 16);
+  const value = await saved.get("nico-draw-cache-v1");
+  assert.ok(Buffer.byteLength(JSON.stringify(value)) <= 64_000);
+  assert.doesNotMatch(JSON.stringify(value), /sm9|thumbnailUrl|viewCounter/);
+});
 
 test("10万件前後の境界でも、全範囲から選んだ順位を正しく保持する", async () => {
   const start = Date.UTC(2007, 0, 1);
@@ -70,20 +190,21 @@ test("API応答時間以上の待機を、別タグ・再起動後も引き継�
   const restarted = new NicoApiClient(saved, f.services);
   await restarted.initialize();
   await restarted.search("三つ目");
-  assert.deepEqual(f.sleeps, [1500, 1500]);
-  assert.equal(f.calls[1].started - (f.calls[0].started + 1500), 1500);
+  assert.deepEqual(f.sleeps, [1500 + PACING_MARGIN_MS, 1500 + PACING_MARGIN_MS]);
+  assert.equal(f.calls[1].started - (f.calls[0].started + 1500), 1500 + PACING_MARGIN_MS);
   assert.equal(f.calls[0].url.searchParams.get("q"), '"音 MAD OR タグ"');
   assert.equal(f.calls[0].url.searchParams.get("targets"), "tagsExact");
   assert.equal(f.calls[0].options.headers["User-Agent"], "RandomNicoVideo/2.0");
 });
 
-test("応答が速い場合も最低1秒待つ", async () => {
+test("速い応答は1秒未満で次へ進み、応答時間と余裕分は待つ", async () => {
   const f = fixture({ duration: 10 });
   const client = new NicoApiClient(storage(), f.services);
   await client.initialize();
   await client.search("a");
   await client.search("b");
-  assert.deepEqual(f.sleeps, [MIN_GAP_MS]);
+  assert.deepEqual(f.sleeps, [10 + PACING_MARGIN_MS]);
+  assert.ok(f.calls[1].started - f.calls[0].started < 1000);
 });
 
 for (const status of [503, 429]) {
@@ -190,13 +311,60 @@ test("同時利用を拒否し、同時にAPI接続しない", async () => {
   assert.equal(concurrent.status, 429);
   assert.equal(concurrent.headers.get("Retry-After"), "5");
   assert.match(await concurrent.text(), /非公式・非営利/);
+  const skipped = await coordinator.fetch(prefetchRequest("background"));
+  assert.equal(skipped.status, 204);
+  assert.equal(calls, 1);
   release();
   const response = await first;
   assert.equal(response.status, 200);
   const body = await response.text();
   assert.match(body, /http-equiv="refresh" content="3;url=https:\/\/nico.ms\/sm9"/);
   assert.match(body, /自己の責任で制作・運営/);
-  assert.equal(calls, 2);
+  assert.equal(calls, 3);
+});
+
+test("通常の抽選が来たら先読みを次のAPI呼び出し前に譲る", async () => {
+  const f = fixture({ duration: 10 });
+  const coordinator = new NicoApiCoordinator(state(), {}, f.services);
+  await coordinator.fetch(request("front", true));
+  let release;
+  let entered;
+  const started = new Promise((resolve) => { entered = resolve; });
+  const gate = new Promise((resolve) => { release = resolve; });
+  const transport = f.services.fetch;
+  f.services.fetch = async (...args) => {
+    if (new URL(args[0]).searchParams.get("q") === '"back"') { entered(); await gate; }
+    return transport(...args);
+  };
+  // クライアントは作成時にトランスポートを保持するため、ここで置き換えます。
+  coordinator.client.transport = f.services.fetch;
+  const background = coordinator.fetch(prefetchRequest("back"));
+  await started;
+  const foreground = coordinator.fetch(request("front", true));
+  release();
+  assert.equal((await background).status, 204);
+  assert.equal((await foreground).status, 200);
+  const back = f.calls.filter((call) => call.url.searchParams.get("q") === '"back"');
+  assert.equal(back.length, 1, "先読みの動画取得へ進む前に通常の抽選へ譲ります。");
+  assert.equal(f.calls.length, 5);
+});
+
+test("API間隔の待機中に通常の抽選が来ても、先読みのAPI接続を見送る", async () => {
+  const f = fixture({ duration: 10 });
+  const coordinator = new NicoApiCoordinator(state(), {}, f.services);
+  await coordinator.fetch(request("front", true));
+  let release;
+  let entered;
+  const started = new Promise((resolve) => { entered = resolve; });
+  const gate = new Promise((resolve) => { release = resolve; });
+  coordinator.client.sleep = async (ms) => { entered(); await gate; f.clock.time += ms; };
+  const background = coordinator.fetch(prefetchRequest("front"));
+  await started;
+  const foreground = coordinator.fetch(request("front", true));
+  release();
+  assert.equal((await background).status, 204);
+  assert.equal((await foreground).status, 200);
+  assert.equal(f.calls.length, 4, "間隔の待機後に行うのは通常の抽選のAPI接続だけです。");
 });
 
 test("各画面に運営責任を表示し、入力をHTMLとして実行させない", async () => {
@@ -255,9 +423,10 @@ test("プレビューに動画情報と再抽選フォームを表示し、自�
     assert.match(body, /name="tag" value="音MAD"/);
     assert.match(body, /もう一度抽選する/);
   }
-  assert.equal(f.calls.length, 4, "動画情報のための追加API呼び出しは不要です。");
-  assert.ok(f.calls[0].url.searchParams.get("fields").includes("thumbnailUrl"));
-  assert.deepEqual(f.sleeps, [MIN_GAP_MS, MIN_GAP_MS, MIN_GAP_MS]);
+  assert.equal(f.calls.length, 4, "初回は更新確認と検索2回、次回は動画取得1回です。");
+  assert.equal(f.calls[1].url.searchParams.get("fields"), "contentId,startTime");
+  assert.ok(f.calls[2].url.searchParams.get("fields").includes("thumbnailUrl"));
+  assert.deepEqual(f.sleeps, [10 + PACING_MARGIN_MS, 10 + PACING_MARGIN_MS, 10 + PACING_MARGIN_MS]);
 });
 
 test("欠けた動画情報には代替表示を使い、不正な画像URL・HTMLを出力しない", async () => {
@@ -295,7 +464,7 @@ test("プレビューの対象なし・休止・入力不正・共有管理エ�
     assert.doesNotMatch(body, /http-equiv="refresh"/);
     if (response.headers.has("Retry-After")) assert.equal(body.match(/再試行までの目安/g).length, 1);
   }
-  assert.equal(down.calls.length, 1);
+  assert.equal(down.calls.length, 2);
 });
 
 test("共有管理が未設定なら、直接APIを呼ぶフォールバックをしない", async () => {
